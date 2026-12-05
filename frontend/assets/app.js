@@ -37,11 +37,53 @@
     return h;
   }
 
+  function badge(text, kind) {
+    return `<span class="badge ${kind || ""}">${text ?? ""}</span>`;
+  }
+
+  function shipStatusBadge(status) {
+    if (status === "已退回冲销") return badge(status, "ok");
+    if (status === "扣留终结") return badge(status, "warn");
+    return badge(status || "已发运");
+  }
+
+  function caseStatusBadge(status) {
+    if (status === "已结案·整车退回") return badge(status, "ok");
+    if (status === "已结案·影子扣留") return badge(status, "ok");
+    if (status === "影子扣留中") return badge(status, "warn");
+    return badge(status || "待纠偏");
+  }
+
+  function lockCardHtml(mutex, lockName) {
+    const holders = (mutex && mutex.holders) || [];
+    const traces = ((mutex && mutex.traces) || []).filter((t) => t.lock_name === lockName);
+    const holder = holders.find((h) => h.lock_name === lockName);
+    const state = holder
+      ? badge(`${holder.holder} · 第 ${holder.generation} 代`, "warn")
+      : badge("空闲", "ok");
+    const traceRows = traces.slice(0, 12).map(
+      (t) => `<tr><td>${t.actor}</td><td>${badge(t.outcome, t.outcome === "won" ? "ok" : "warn")}</td><td>${t.created_at}</td></tr>`
+    ).join("");
+    return `
+      <div class="card">
+        <h2>错发纠偏锁</h2>
+        <p class="muted">锁名「${lockName}」：整车退回与影子扣留共用，争用落败只记痕迹、不得双成。当前持锁：${state}</p>
+        ${traceRows ? `<table class="data"><thead><tr><th>工号</th><th>结果</th><th>时间</th></tr></thead><tbody>${traceRows}</tbody></table>` : "<p class='muted'>尚无争用痕迹</p>"}
+      </div>`;
+  }
+
   async function renderHome() {
-    const [dash, meta] = await Promise.all([API.get("/api/dashboard"), API.get("/api/meta")]);
+    const [dash, meta, complaints, holds] = await Promise.all([
+      API.get("/api/dashboard"),
+      API.get("/api/meta"),
+      API.get("/api/complaints").catch(() => []),
+      API.get("/api/holds").catch(() => []),
+    ]);
     const chain = (meta.trace_chain || [])
       .map((s) => `<span>${s}</span>`)
       .join("");
+    const cboard = dash.complaint || {};
+    const hboard = dash.hold || {};
     main.innerHTML = `
       <div class="card"><h2>主链路追溯</h2><div class="chain">${chain}</div>
       <p class="muted">${meta.blurb || ""}</p></div>
@@ -55,11 +97,38 @@
         <div class="card"><h2>垛场余吨</h2><div class="stat">${dash.stack.remain_tons_total}</div>
           <span class="muted">垛位 ${dash.stack.stack_count}</span></div>
         <div class="card"><h2>累计发运</h2><div class="stat">${dash.ship.shipped_tons}</div>
-          <span class="muted">扣垛吨</span></div>
+          <span class="muted">扣垛吨（已冲销退回 ${dash.ship.reversed_tons || 0}t 不计）</span></div>
         <div class="card"><h2>外置仪器</h2>
           <p>热量计：<span class="badge ${dash.calorimeter.linked ? "ok" : "warn"}">${dash.calorimeter.linked ? "已联" : "空桩"}</span></p>
           <p>含水仪：<span class="badge ${dash.moisture_meter.linked ? "ok" : "warn"}">${dash.moisture_meter.linked ? "已联" : "空桩"}</span></p>
         </div>
+      </div>
+      <div class="card">
+        <h2>客诉退货纠偏 · peatbriq-10（错发运择一）</h2>
+        <p class="muted">错发运须在 <a href="/complaint.html">客诉台账</a> 中「整车退回」或「影子扣留」择一；
+          整车退回与发运主账冲销同事务，影子扣留升正后原子改写为扣留终结；共用「错发纠偏锁」，禁止双开。</p>
+        <div class="grid">
+          <div class="card"><h2>待纠偏台账</h2><div class="stat">${cboard.open ?? 0}</div>
+            <span class="muted">已立案未执行</span></div>
+          <div class="card"><h2>整车退回已冲销</h2><div class="stat">${cboard.returned ?? 0}</div>
+            <span class="muted">甲路 · 退回指令与冲销同事务</span></div>
+          <div class="card"><h2>影子扣留中</h2><div class="stat">${cboard.holding ?? hboard.shadow ?? 0}</div>
+            <span class="muted">主账保持原发运态 · ${hboard.shadow_tons ?? 0}t 在圈</span></div>
+          <div class="card"><h2>扣留终结</h2><div class="stat">${cboard.hold_closed ?? hboard.promoted ?? 0}</div>
+            <span class="muted">乙路 · 确认升正原子改写</span></div>
+        </div>
+        ${
+          complaints.length
+            ? tableFrom(complaints.slice(0, 5), [
+                { key: "complaint_code", label: "客诉单" },
+                { key: "dispatch_code", label: "发运单" },
+                { key: "mode", label: "择一方式" },
+                { key: "status", label: "状态", fmt: (r) => caseStatusBadge(r.status) },
+              ])
+            : "<p class='muted'>暂无客诉台账记录；从发运页对错发运登记客诉。</p>"
+        }
+        <p style="margin-top:.6rem"><a class="button-link" href="/complaint.html">进入客诉台账 →</a>
+          &nbsp;<a class="button-link" href="/hold.html">进入影子扣留圈 →</a></p>
       </div>
       <div class="card handbook"><h2>作业手册</h2><ul>
         ${(meta.handbook || []).map((b) => `<li><strong>${b.title}</strong> — ${b.body}</li>`).join("")}
@@ -470,6 +539,7 @@
     );
     const rows = await API.get("/api/dispatches");
     const berths = await API.get("/api/ref/berths");
+    const activeRows = rows.filter((r) => r.status === "已发运" && !r.complaint_code);
     main.innerHTML = `
       <div class="card">
         <h2>发运扣垛</h2>
@@ -484,15 +554,51 @@
         <p class="muted">无合格正式热值证禁止扣吨。</p>
       </div>
       <div class="card">
-        <h2>发运记录</h2>
+        <h2>错发运纠偏 · 择一入口（peatbriq-10）</h2>
+        <p class="muted">错发运后只允许一种纠偏落库：<strong>整车退回</strong>（退回指令与发运主账冲销同事务）
+          或 <strong>影子扣留</strong>（先入扣留圈，确认后原子改写扣留终结）。
+          本页只提供「登记客诉」一个去向，不在发运页同时亮退回与扣留，杜绝双开。</p>
+        <div id="ship-corr-actions"></div>
+      </div>
+      <div class="card">
+        <h2>发运记录（发运主账）</h2>
         ${tableFrom(rows, [
           { key: "dispatch_code", label: "单号" },
           { key: "stack_code", label: "垛" },
           { key: "tons_out", label: "吨" },
           { key: "berth", label: "泊位" },
           { key: "grade", label: "证档" },
+          { key: "status", label: "主账状态", fmt: (r) => shipStatusBadge(r.status) },
+          {
+            key: "correction",
+            label: "纠偏去向",
+            fmt: (r) =>
+              r.return_code
+                ? badge(`整车退回 · ${r.return_code}`, "ok")
+                : r.hold_code
+                  ? badge(`影子扣留 · ${r.hold_code}`, "warn")
+                  : r.complaint_code
+                    ? badge(`客诉 ${r.complaint_code}`, "warn")
+                    : "<span class='muted'>未纠偏</span>",
+          },
         ])}
       </div>`;
+    const corr = document.getElementById("ship-corr-actions");
+    if (!activeRows.length) {
+      corr.innerHTML = "<p class='muted'>没有待纠偏的原发运单。</p>";
+    } else {
+      activeRows.forEach((r) => {
+        const wrap = el("div", "inline ship-corr-row");
+        const info = el("span", "muted", `${r.dispatch_code} · ${r.stack_code} · ${r.tons_out}t · ${r.berth || "未填泊位"}`);
+        const b = el("button", "secondary", `登记客诉 · 对 ${r.dispatch_code} 择一纠偏`);
+        b.type = "button";
+        b.onclick = () => {
+          window.location.href = `/complaint.html?dispatch_id=${r.id}`;
+        };
+        wrap.append(info, b);
+        corr.appendChild(wrap);
+      });
+    }
     document.getElementById("form-ship").onsubmit = async (ev) => {
       ev.preventDefault();
       const fd = new FormData(ev.target);
@@ -510,6 +616,170 @@
         flash(e.message, "err");
       }
     };
+  }
+
+  async function renderComplaint() {
+    const [cases, dispatches, mutexState] = await Promise.all([
+      API.get("/api/complaints"),
+      API.get("/api/dispatches"),
+      API.get("/api/mutex").catch(() => ({ holders: [], traces: [] })),
+    ]);
+    const presetId = new URLSearchParams(window.location.search).get("dispatch_id");
+    const openShips = dispatches.filter((d) => d.status === "已发运" && !d.complaint_code);
+    const preset = presetId ? String(presetId) : "";
+    main.innerHTML = `
+      <div class="card">
+        <h2>客诉退货台账 · 立案择一</h2>
+        <form class="inline" id="form-complaint">
+          <label>客诉单号<input name="complaint_code" required placeholder="KS-F10-001" /></label>
+          <label>错发运单<select name="dispatch_id" required>
+            ${openShips.length ? openShips.map((d) => `<option value="${d.id}" ${preset === String(d.id) ? "selected" : ""}>${d.dispatch_code} · ${d.stack_code} · ${d.tons_out}t</option>`).join("") : "<option value=''>无待立案发运单</option>"}
+          </select></label>
+          <label>客户/车方<input name="customer" placeholder="如 北洼砖业" /></label>
+          <label>错发原因<input name="reason" placeholder="错发档位 / 错道 / 数量" /></label>
+          <label>纠偏方式<select name="mode" required>
+            <option value="整车退回">整车退回（同事务冲销）</option>
+            <option value="影子扣留">影子扣留（入圈后升正）</option>
+          </select></label>
+          <label>备注<input name="note" /></label>
+          <button type="submit">立客诉案</button>
+        </form>
+        <p class="muted">主链路：一笔错发运只能「整车退回」或「影子扣留」择一；立案后按所选方式执行，
+          跨路操作与重复纠偏都会被「错发纠偏锁」和状态机拒绝。</p>
+      </div>
+      <div class="card">
+        <h2>客诉台账</h2>
+        ${tableFrom(cases, [
+          { key: "complaint_code", label: "客诉单" },
+          { key: "dispatch_code", label: "错发运单" },
+          { key: "customer", label: "客户/车方" },
+          { key: "reason", label: "错发原因" },
+          { key: "mode", label: "择一方式", fmt: (r) => badge(r.mode, r.mode === "整车退回" ? "ok" : "warn") },
+          { key: "status", label: "台账状态", fmt: (r) => caseStatusBadge(r.status) },
+          { key: "created_at", label: "立案时间" },
+        ])}
+        <div id="complaint-actions"></div>
+      </div>
+      ${lockCardHtml(mutexState, "错发纠偏锁")}`;
+
+    const act = document.getElementById("complaint-actions");
+    cases.forEach((c) => {
+      const wrap = el("div", "inline");
+      const label = el("span", "muted", `${c.complaint_code}（${c.dispatch_code}）`);
+      wrap.append(label);
+      if (c.status === "待纠偏" && c.mode === "整车退回") {
+        const b = el("button", "", "下达整车退回 · 与发运主账冲销同事务");
+        b.type = "button";
+        b.onclick = async () => {
+          try {
+            await API.post(`/api/complaints/${c.id}/return`, {});
+            flash(`客诉 ${c.complaint_code}：退回指令与冲销已同事务落库`, "ok");
+            renderComplaint();
+          } catch (e) {
+            flash(e.message, "err");
+          }
+        };
+        wrap.append(b);
+      } else if (c.status === "待纠偏" && c.mode === "影子扣留") {
+        const b = el("button", "secondary", "引入影子扣留圈（主账保持原发运态）");
+        b.type = "button";
+        b.onclick = async () => {
+          try {
+            await API.post(`/api/complaints/${c.id}/hold`, {});
+            flash(`客诉 ${c.complaint_code}：车辆已入影子扣留圈，待确认升正`, "ok");
+            renderComplaint();
+          } catch (e) {
+            flash(e.message, "err");
+          }
+        };
+        wrap.append(b);
+      } else if (c.status === "影子扣留中") {
+        const a = el("a", "button-link", "前往扣留页确认升正 →");
+        a.href = "/hold.html";
+        wrap.append(a);
+      } else {
+        wrap.append(el("span", "muted", "本案已结案，无纠偏动作"));
+      }
+      act.appendChild(wrap);
+    });
+
+    document.getElementById("form-complaint").onsubmit = async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(ev.target);
+      const dispatchId = parseInt(fd.get("dispatch_id"), 10);
+      if (!dispatchId) {
+        flash("没有可立案的原发运单（可能均已纠偏）", "err");
+        return;
+      }
+      try {
+        await API.post("/api/complaints", {
+          complaint_code: (fd.get("complaint_code") || "").trim(),
+          dispatch_id: dispatchId,
+          customer: fd.get("customer") || "",
+          reason: fd.get("reason") || "",
+          mode: fd.get("mode"),
+          note: fd.get("note") || "",
+        });
+        flash("客诉台账已立案，请按择一方式执行纠偏", "ok");
+        renderComplaint();
+      } catch (e) {
+        flash(e.message, "err");
+      }
+    };
+  }
+
+  async function renderHold() {
+    const [holds, mutexState] = await Promise.all([
+      API.get("/api/holds"),
+      API.get("/api/mutex").catch(() => ({ holders: [], traces: [] })),
+    ]);
+    const shadow = holds.filter((h) => h.status === "影子扣留中");
+    main.innerHTML = `
+      <div class="card">
+        <h2>影子扣留圈 · 错发运乙路</h2>
+        <p class="muted">车辆先入圈扣留，<strong>升正确认前发运主账保持「已发运」原发运态</strong>
+          （不冲销、不回补垛吨）；确认后由条件更新<strong>原子改写为「扣留终结」</strong>。
+          与整车退回互斥，共用「错发纠偏锁」，禁止一边冲销一边扣留双开。</p>
+        <div class="stat">${shadow.length}</div><span class="muted">辆/单在影子扣留中 · 共 ${holds.length} 条扣留记录</span>
+      </div>
+      <div class="card">
+        <h2>扣留圈记录</h2>
+        ${tableFrom(holds, [
+          { key: "hold_code", label: "扣留圈编号" },
+          { key: "complaint_code", label: "客诉单" },
+          { key: "dispatch_code", label: "发运单" },
+          { key: "stack_code", label: "垛" },
+          { key: "tons_held", label: "扣留吨" },
+          { key: "status", label: "状态", fmt: (r) => (r.status === "影子扣留中" ? badge(r.status, "warn") : badge(r.status, "ok")) },
+          { key: "created_at", label: "入圈时间" },
+          { key: "promoted_at", label: "升正时间" },
+        ])}
+        <div id="hold-actions"></div>
+      </div>
+      ${lockCardHtml(mutexState, "错发纠偏锁")}`;
+
+    const act = document.getElementById("hold-actions");
+    holds
+      .filter((h) => h.status === "影子扣留中")
+      .forEach((h) => {
+        const wrap = el("div", "inline");
+        wrap.append(el("span", "muted", `${h.hold_code}（${h.dispatch_code} · ${h.tons_held}t）`));
+        const b = el("button", "", "确认升正 · 原子改写为扣留终结");
+        b.type = "button";
+        b.onclick = async () => {
+          if (!window.confirm(`确认将 ${h.hold_code} 升正？发运主账 ${h.dispatch_code} 将原子改写为「扣留终结」。`)) return;
+          try {
+            await API.post(`/api/holds/${h.id}/confirm`, {});
+            flash(`${h.hold_code} 已升正，发运主账改写为扣留终结`, "ok");
+            renderHold();
+          } catch (e) {
+            flash(e.message, "err");
+          }
+        };
+        wrap.append(b);
+        act.appendChild(wrap);
+      });
+    if (!shadow.length) act.innerHTML = "<p class='muted'>当前没有影子扣留中的车辆。</p>";
   }
 
   async function renderStubs() {
@@ -580,6 +850,8 @@
     calorific: renderCalorific,
     stack: renderStack,
     ship: renderShip,
+    complaint: renderComplaint,
+    hold: renderHold,
     stubs: renderStubs,
   };
 

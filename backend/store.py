@@ -174,7 +174,51 @@ CREATE TABLE IF NOT EXISTS ship_dispatches (
   tons_out REAL NOT NULL,
   berth TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
-  operator TEXT DEFAULT ''
+  operator TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT '已发运',
+  correction_mode TEXT NOT NULL DEFAULT '',
+  corrected_at TEXT NOT NULL DEFAULT ''
+);
+
+-- peatbriq-10 · 客诉退货台账：一笔错发运只立一案，纠偏方式择一
+CREATE TABLE IF NOT EXISTS customer_complaints (
+  id INTEGER PRIMARY KEY,
+  complaint_code TEXT NOT NULL UNIQUE,
+  dispatch_id INTEGER NOT NULL UNIQUE REFERENCES ship_dispatches(id),
+  customer TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  mode TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT '待纠偏',
+  note TEXT NOT NULL DEFAULT '',
+  actor TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  resolved_at TEXT NOT NULL DEFAULT ''
+);
+
+-- peatbriq-10 · 甲路：整车退回指令（与发运主账冲销同事务落库）
+CREATE TABLE IF NOT EXISTS ship_returns (
+  id INTEGER PRIMARY KEY,
+  return_code TEXT NOT NULL UNIQUE,
+  complaint_id INTEGER REFERENCES customer_complaints(id),
+  dispatch_id INTEGER NOT NULL UNIQUE REFERENCES ship_dispatches(id),
+  tons_return REAL NOT NULL,
+  status TEXT NOT NULL DEFAULT '已退回',
+  actor TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+
+-- peatbriq-10 · 乙路：影子扣留圈（升正前主账保持原发运态）
+CREATE TABLE IF NOT EXISTS ship_holds (
+  id INTEGER PRIMARY KEY,
+  hold_code TEXT NOT NULL UNIQUE,
+  complaint_id INTEGER REFERENCES customer_complaints(id),
+  dispatch_id INTEGER NOT NULL UNIQUE REFERENCES ship_dispatches(id),
+  circle TEXT NOT NULL DEFAULT '影子扣留圈',
+  tons_held REAL NOT NULL,
+  status TEXT NOT NULL DEFAULT '影子扣留中',
+  actor TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  promoted_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS mutex_holders (
@@ -250,8 +294,25 @@ def write_journal(
     )
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def migrate_schema(conn: sqlite3.Connection) -> None:
+    """对既有库做幂等 additive 迁移（ peatbriq-10 发运状态机列）。"""
+    cols = _table_columns(conn, "ship_dispatches")
+    if cols and "status" not in cols:
+        conn.execute("ALTER TABLE ship_dispatches ADD COLUMN status TEXT NOT NULL DEFAULT '已发运'")
+    if cols and "correction_mode" not in cols:
+        conn.execute("ALTER TABLE ship_dispatches ADD COLUMN correction_mode TEXT NOT NULL DEFAULT ''")
+    if cols and "corrected_at" not in cols:
+        conn.execute("ALTER TABLE ship_dispatches ADD COLUMN corrected_at TEXT NOT NULL DEFAULT ''")
+    conn.commit()
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(DDL)
+    migrate_schema(conn)
     conn.commit()
 
 

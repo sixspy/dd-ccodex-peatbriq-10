@@ -1,6 +1,7 @@
 """peatbriq · 泥炭压砖燃料台入口。"""
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
@@ -11,8 +12,10 @@ from pydantic import BaseModel, Field
 from backend import (
     calorific_flow,
     calorimeter_stub,
+    complaint_flow,
     cut_flow,
     dry_flow,
+    hold_flow,
     identity,
     moisture_stub,
     mutex,
@@ -61,8 +64,12 @@ def actor_from(authorization: str | None, *, write: bool = False) -> dict:
 def map_err(exc: Exception) -> HTTPException:
     if isinstance(exc, LookupError):
         return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, policy.ConflictError):
+        return HTTPException(status_code=409, detail=str(exc))
     if isinstance(exc, policy.PolicyError):
         return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, sqlite3.IntegrityError):
+        return HTTPException(status_code=400, detail=f"数据唯一约束冲突：{exc}")
     if isinstance(exc, PermissionError):
         return HTTPException(status_code=403, detail=str(exc))
     if isinstance(exc, HTTPException):
@@ -124,6 +131,8 @@ def api_dashboard(authorization: str | None = Header(default=None)):
         "calorific": calorific_flow.calorific_board(conn),
         "stack": stack_flow.stack_board(conn),
         "ship": ship_flow.ship_board(conn),
+        "complaint": complaint_flow.complaint_board(conn),
+        "hold": hold_flow.hold_board(conn),
         "calorimeter": calorimeter_stub.get_state(conn),
         "moisture_meter": moisture_stub.get_state(conn),
     }
@@ -528,6 +537,73 @@ def api_dispatch(body: DispatchBody, authorization: str | None = Header(default=
             berth=body.berth,
             actor=user["login_name"],
         )
+    except Exception as e:
+        raise map_err(e) from e
+
+
+# ---------- peatbriq-10 · 客诉退货台账 / 错发运纠偏（整车退回 or 影子扣留择一） ----------
+class ComplaintBody(BaseModel):
+    complaint_code: str
+    dispatch_id: int
+    mode: str
+    customer: str = ""
+    reason: str = ""
+    note: str = ""
+
+
+@app.get("/api/complaints")
+def api_complaints(authorization: str | None = Header(default=None)):
+    actor_from(authorization)
+    return complaint_flow.list_complaints(db())
+
+
+@app.post("/api/complaints")
+def api_create_complaint(body: ComplaintBody, authorization: str | None = Header(default=None)):
+    user = actor_from(authorization, write=True)
+    try:
+        return complaint_flow.file_complaint(
+            db(),
+            complaint_code=body.complaint_code,
+            dispatch_id=body.dispatch_id,
+            mode=body.mode,
+            actor=user["login_name"],
+            customer=body.customer,
+            reason=body.reason,
+            note=body.note,
+        )
+    except Exception as e:
+        raise map_err(e) from e
+
+
+@app.post("/api/complaints/{complaint_id}/return")
+def api_complaint_return(complaint_id: int, authorization: str | None = Header(default=None)):
+    user = actor_from(authorization, write=True)
+    try:
+        return complaint_flow.execute_return(db(), complaint_id, user["login_name"])
+    except Exception as e:
+        raise map_err(e) from e
+
+
+@app.post("/api/complaints/{complaint_id}/hold")
+def api_complaint_enter_hold(complaint_id: int, authorization: str | None = Header(default=None)):
+    user = actor_from(authorization, write=True)
+    try:
+        return complaint_flow.enter_hold(db(), complaint_id, user["login_name"])
+    except Exception as e:
+        raise map_err(e) from e
+
+
+@app.get("/api/holds")
+def api_holds(authorization: str | None = Header(default=None)):
+    actor_from(authorization)
+    return hold_flow.list_holds(db())
+
+
+@app.post("/api/holds/{hold_id}/confirm")
+def api_hold_confirm(hold_id: int, authorization: str | None = Header(default=None)):
+    user = actor_from(authorization, write=True)
+    try:
+        return complaint_flow.confirm_hold(db(), hold_id, user["login_name"])
     except Exception as e:
         raise map_err(e) from e
 
